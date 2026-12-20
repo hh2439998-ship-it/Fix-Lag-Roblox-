@@ -1,0 +1,264 @@
+-- rollo_fixlag.lua  |  Blox Fruits FPS hub: Xi Mang / Xoa Hieu Ung / Treo May
+local Players          = game:GetService("Players")
+local Lighting         = game:GetService("Lighting")
+local RunService       = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local VirtualUser      = game:GetService("VirtualUser")
+
+local lp = Players.LocalPlayer
+
+if getgenv then
+	if getgenv().RolloFixLag then getgenv().RolloFixLag:Destroy() end
+end
+
+-- ===== luu trang thai goc de khoi phuc =====
+local weak = { __mode = "k" }
+local saved = {
+	parts = setmetatable({}, weak),
+	fx    = setmetatable({}, weak),
+	light = nil,
+	quality = nil,
+	fpscap = 60,
+}
+
+local mode = { cement = false, clean = false, afk = false }
+local conns = {}
+
+local DISABLE_CLASSES = {
+	ParticleEmitter = true, Trail = true, Beam = true, Fire = true,
+	Smoke = true, Sparkles = true, PointLight = true, SpotLight = true,
+	SurfaceLight = true, Highlight = true, BloomEffect = true,
+	BlurEffect = true, ColorCorrectionEffect = true, SunRaysEffect = true,
+	DepthOfFieldEffect = true,
+}
+-- hieu ung moi sinh ra (chieu skill) thi huy han, vi Emit() van chay khi Enabled=false
+local DESTROY_NEW = {
+	ParticleEmitter = true, Trail = true, Beam = true,
+	Fire = true, Smoke = true, Sparkles = true,
+}
+
+local function sweep(root, fn)
+	local n = 0
+	for _, d in ipairs(root:GetDescendants()) do
+		pcall(fn, d)
+		n += 1
+		if n % 400 == 0 then task.wait() end
+	end
+end
+
+-- ===== che do 1: do hoa xi mang =====
+-- chi doi Material / bong / do vat the. Khong dong vao CanCollide, Transparency, Size
+-- nen khong xuyen tuong va khong mat vat the.
+local function cementPart(p)
+	if p:IsA("BasePart") and not p:IsA("Terrain") then
+		if not saved.parts[p] then
+			saved.parts[p] = { p.Material, p.Reflectance, p.CastShadow }
+		end
+		p.Material = Enum.Material.SmoothPlastic
+		p.Reflectance = 0
+		p.CastShadow = false
+	end
+end
+
+local function setCement(on)
+	mode.cement = on
+	if on then
+		saved.light = saved.light or {
+			GlobalShadows = Lighting.GlobalShadows,
+			FogEnd = Lighting.FogEnd,
+			ShadowSoftness = Lighting.ShadowSoftness,
+		}
+		saved.quality = saved.quality or settings().Rendering.QualityLevel
+		Lighting.GlobalShadows = false
+		Lighting.FogEnd = 9e9
+		pcall(function() Lighting.ShadowSoftness = 0 end)
+		pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel.Level01 end)
+		local terrain = workspace:FindFirstChildOfClass("Terrain")
+		if terrain then
+			terrain.WaterWaveSize = 0
+			terrain.WaterWaveSpeed = 0
+			terrain.WaterReflectance = 0
+			pcall(function() sethiddenproperty(terrain, "Decoration", false) end)
+		end
+		conns.cementAdd = workspace.DescendantAdded:Connect(function(d)
+			task.defer(pcall, cementPart, d)
+		end)
+		task.spawn(sweep, workspace, cementPart)
+	else
+		if conns.cementAdd then conns.cementAdd:Disconnect() conns.cementAdd = nil end
+		for p, v in pairs(saved.parts) do
+			pcall(function()
+				p.Material, p.Reflectance, p.CastShadow = v[1], v[2], v[3]
+			end)
+			saved.parts[p] = nil
+		end
+		if saved.light then
+			for k, v in pairs(saved.light) do pcall(function() Lighting[k] = v end) end
+		end
+		if saved.quality then
+			pcall(function() settings().Rendering.QualityLevel = saved.quality end)
+		end
+	end
+end
+
+-- ===== che do 2: xoa hieu ung / texture, giu nha va do vat, khong xuyen tuong =====
+-- Sky giu nguyen. Part giu nguyen. Chi tat hieu ung, decal, texture, anh sang rac.
+local function cleanInst(d, isNew)
+	local cls = d.ClassName
+	if isNew and DESTROY_NEW[cls] then
+		d:Destroy()
+	elseif DISABLE_CLASSES[cls] then
+		if not saved.fx[d] then saved.fx[d] = { "Enabled", d.Enabled } end
+		d.Enabled = false
+	elseif cls == "Explosion" then
+		if not saved.fx[d] then saved.fx[d] = { "Visible", d.Visible } end
+		d.Visible = false
+	elseif cls == "Decal" or cls == "Texture" then
+		if d.Parent and d.Parent.Name ~= "Head" then
+			if not saved.fx[d] then saved.fx[d] = { "Transparency", d.Transparency } end
+			d.Transparency = 1
+		end
+	elseif cls == "Atmosphere" then
+		if not saved.fx[d] then saved.fx[d] = { "Density", d.Density } end
+		d.Density = 0
+	end
+end
+
+local function setClean(on)
+	mode.clean = on
+	if on then
+		conns.cleanW = workspace.DescendantAdded:Connect(function(d)
+			task.defer(pcall, cleanInst, d, true)
+		end)
+		conns.cleanL = Lighting.DescendantAdded:Connect(function(d)
+			task.defer(pcall, cleanInst, d, true)
+		end)
+		task.spawn(sweep, workspace, function(d) cleanInst(d, false) end)
+		task.spawn(sweep, Lighting,  function(d) cleanInst(d, false) end)
+	else
+		if conns.cleanW then conns.cleanW:Disconnect() conns.cleanW = nil end
+		if conns.cleanL then conns.cleanL:Disconnect() conns.cleanL = nil end
+		for inst, rec in pairs(saved.fx) do
+			pcall(function() inst[rec[1]] = rec[2] end)
+			saved.fx[inst] = nil
+		end
+	end
+end
+
+-- ===== che do 3: treo may (tat render 3D, ha FPS cap) =====
+local function setAfk(on)
+	mode.afk = on
+	pcall(function() RunService:Set3dRenderingEnabled(not on) end)
+	if setfpscap then pcall(setfpscap, on and 12 or saved.fpscap) end
+end
+
+conns.idle = lp.Idled:Connect(function()
+	VirtualUser:CaptureController()
+	VirtualUser:ClickButton2(Vector2.new(0, 0))
+end)
+
+-- ===== UI =====
+local function guiParent()
+	if gethui then
+		local ok, h = pcall(gethui)
+		if ok and h then return h end
+	end
+	local ok = pcall(function() return game:GetService("CoreGui").Name end)
+	return ok and game:GetService("CoreGui") or lp:WaitForChild("PlayerGui")
+end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "RolloFixLag"
+gui.ResetOnSpawn = false
+gui.Parent = guiParent()
+
+local frame = Instance.new("Frame")
+frame.Size = UDim2.fromOffset(230, 212)
+frame.Position = UDim2.new(0, 24, 0.5, -106)
+frame.BackgroundColor3 = Color3.fromRGB(24, 24, 28)
+frame.BorderSizePixel = 0
+frame.Parent = gui
+Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 10)
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, 0, 0, 34)
+title.BackgroundTransparency = 1
+title.Text = "ROLLO  FIX LAG"
+title.Font = Enum.Font.GothamBold
+title.TextSize = 15
+title.TextColor3 = Color3.fromRGB(235, 235, 240)
+title.Parent = frame
+
+local OFF = Color3.fromRGB(52, 52, 60)
+local ON  = Color3.fromRGB(46, 160, 98)
+
+local function makeButton(label, y, onToggle)
+	local b = Instance.new("TextButton")
+	b.Size = UDim2.new(1, -24, 0, 38)
+	b.Position = UDim2.new(0, 12, 0, y)
+	b.BackgroundColor3 = OFF
+	b.BorderSizePixel = 0
+	b.Font = Enum.Font.GothamMedium
+	b.TextSize = 13
+	b.TextColor3 = Color3.fromRGB(235, 235, 240)
+	b.Text = label .. "  [TAT]"
+	b.AutoButtonColor = true
+	b.Parent = frame
+	Instance.new("UICorner", b).CornerRadius = UDim.new(0, 8)
+	local state = false
+	b.MouseButton1Click:Connect(function()
+		state = not state
+		b.BackgroundColor3 = state and ON or OFF
+		b.Text = label .. (state and "  [BAT]" or "  [TAT]")
+		onToggle(state)
+	end)
+	return b
+end
+
+makeButton("1. Do hoa xi mang",      42,  setCement)
+makeButton("2. Xoa hieu ung",        88,  setClean)
+makeButton("3. Treo may (tat 3D)",   134, setAfk)
+
+local hint = Instance.new("TextLabel")
+hint.Size = UDim2.new(1, -24, 0, 30)
+hint.Position = UDim2.new(0, 12, 0, 176)
+hint.BackgroundTransparency = 1
+hint.Font = Enum.Font.Gotham
+hint.TextSize = 11
+hint.TextColor3 = Color3.fromRGB(150, 150, 160)
+hint.Text = "RightCtrl: an/hien  |  keo thanh tieu de de di chuyen"
+hint.TextWrapped = true
+hint.Parent = frame
+
+-- keo tha
+local dragging, dragStart, startPos
+title.InputBegan:Connect(function(i)
+	if i.UserInputType == Enum.UserInputType.MouseButton1
+		or i.UserInputType == Enum.UserInputType.Touch then
+		dragging, dragStart, startPos = true, i.Position, frame.Position
+		i.Changed:Connect(function()
+			if i.UserInputState == Enum.UserInputState.End then dragging = false end
+		end)
+	end
+end)
+UserInputService.InputChanged:Connect(function(i)
+	if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement
+		or i.UserInputType == Enum.UserInputType.Touch) then
+		local d = i.Position - dragStart
+		frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X,
+			startPos.Y.Scale, startPos.Y.Offset + d.Y)
+	end
+end)
+UserInputService.InputBegan:Connect(function(i, gp)
+	if not gp and i.KeyCode == Enum.KeyCode.RightControl then
+		frame.Visible = not frame.Visible
+	end
+end)
+
+-- don dep khi chay lai script
+local handle = { Destroy = function()
+	setAfk(false); setClean(false); setCement(false)
+	for _, c in pairs(conns) do pcall(function() c:Disconnect() end) end
+	gui:Destroy()
+end }
+if getgenv then getgenv().RolloFixLag = handle end
