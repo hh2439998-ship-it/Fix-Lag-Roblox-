@@ -1,0 +1,366 @@
+-- rollo_fixlag.lua | Blox Fruits FPS hub: 1 Xi Mang | 2 Fix Lag Manh | 3 Treo May
+local Players          = game:GetService("Players")
+local Lighting         = game:GetService("Lighting")
+local RunService       = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local VirtualUser      = game:GetService("VirtualUser")
+local StarterGui       = game:GetService("StarterGui")
+
+local lp = Players.LocalPlayer
+while not lp do task.wait() lp = Players.LocalPlayer end
+
+local function notify(title, text)
+	pcall(function()
+		StarterGui:SetCore("SendNotification", { Title = title, Text = text, Duration = 6 })
+	end)
+end
+
+local function main()
+	if getgenv and getgenv().RolloFixLag then
+		pcall(function() getgenv().RolloFixLag.Destroy() end)
+	end
+
+	local weak = { __mode = "k" }
+	local origC = setmetatable({}, weak) -- goc cua che do xi mang
+	local origF = setmetatable({}, weak) -- goc cua che do fix lag manh
+	local origLight, origQuality
+	local conns = {}
+	local fxFolderConn
+
+	local function put(store, inst, prop, val)
+		local rec = store[inst]
+		if not rec then rec = {} store[inst] = rec end
+		if rec[prop] == nil then rec[prop] = inst[prop] end
+		inst[prop] = val
+	end
+
+	local function restore(store)
+		for inst, rec in pairs(store) do
+			for prop, v in pairs(rec) do
+				pcall(function() inst[prop] = v end)
+			end
+			store[inst] = nil
+		end
+	end
+
+	local function sweep(root, fn)
+		local n = 0
+		for _, d in ipairs(root:GetDescendants()) do
+			pcall(fn, d)
+			n += 1
+			if n % 300 == 0 then task.wait() end
+		end
+	end
+
+	-- nhan vat va quai giu nguyen de con nhin ra nguoi/dich
+	local function isCharacterPart(inst)
+		local m = inst:FindFirstAncestorOfClass("Model")
+		while m do
+			if m:FindFirstChildOfClass("Humanoid") then return true end
+			m = m.Parent and m.Parent:FindFirstAncestorOfClass("Model")
+		end
+		return false
+	end
+
+	local POST = {
+		BloomEffect = true, BlurEffect = true, ColorCorrectionEffect = true,
+		SunRaysEffect = true, DepthOfFieldEffect = true,
+	}
+	local LIGHTS = { PointLight = true, SpotLight = true, SurfaceLight = true, Highlight = true }
+	local PARTICLES = { ParticleEmitter = true, Trail = true, Beam = true,
+		Fire = true, Smoke = true, Sparkles = true }
+
+	-- ===== 1. DO HOA XI MANG =====
+	-- Chi doi Material/mau/bong/texture. Khong dong vao CanCollide, Size, Transparency cua Part
+	-- => khong xuyen tuong, khong mat nha. Chieu skill chi mo di, con nhin ra.
+	local function cementInst(d)
+		local cls = d.ClassName
+		if d:IsA("BasePart") and cls ~= "Terrain" then
+			if isCharacterPart(d) then return end
+			put(origC, d, "Material", Enum.Material.SmoothPlastic)
+			put(origC, d, "Reflectance", 0)
+			put(origC, d, "CastShadow", false)
+			local h, s, v = d.Color:ToHSV()
+			put(origC, d, "Color", Color3.fromHSV(h, s * 0.35, v))
+			if cls == "MeshPart" then put(origC, d, "TextureID", "") end
+		elseif cls == "SpecialMesh" then
+			if not isCharacterPart(d) then put(origC, d, "TextureId", "") end
+		elseif cls == "Decal" or cls == "Texture" then
+			if not isCharacterPart(d) then put(origC, d, "Transparency", 1) end
+		elseif cls == "ParticleEmitter" then
+			put(origC, d, "Rate", 0)
+			put(origC, d, "Lifetime", NumberRange.new(0.1, 0.2))
+			put(origC, d, "Transparency", NumberSequence.new(0.5))
+		elseif cls == "Trail" then
+			put(origC, d, "Lifetime", 0.1)
+			put(origC, d, "Transparency", NumberSequence.new(0.8))
+		elseif cls == "Beam" then
+			put(origC, d, "Transparency", NumberSequence.new(0.8))
+		elseif cls == "Fire" or cls == "Smoke" or cls == "Sparkles" or LIGHTS[cls] or POST[cls] then
+			put(origC, d, "Enabled", false)
+		end
+	end
+
+	local function setCement(on)
+		if on then
+			origLight = origLight or {
+				GlobalShadows = Lighting.GlobalShadows,
+				FogEnd = Lighting.FogEnd,
+			}
+			pcall(function() origQuality = origQuality or settings().Rendering.QualityLevel end)
+			Lighting.GlobalShadows = false
+			Lighting.FogEnd = 9e9
+			pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel.Level01 end)
+			local terrain = workspace:FindFirstChildOfClass("Terrain")
+			if terrain then
+				pcall(function()
+					put(origC, terrain, "WaterWaveSize", 0)
+					put(origC, terrain, "WaterWaveSpeed", 0)
+					put(origC, terrain, "WaterReflectance", 0)
+				end)
+				pcall(function() sethiddenproperty(terrain, "Decoration", false) end)
+			end
+			conns.cementW = workspace.DescendantAdded:Connect(function(d)
+				task.defer(pcall, cementInst, d)
+			end)
+			conns.cementL = Lighting.DescendantAdded:Connect(function(d)
+				task.defer(pcall, cementInst, d)
+			end)
+			task.spawn(sweep, workspace, cementInst)
+			task.spawn(sweep, Lighting, cementInst)
+		else
+			if conns.cementW then conns.cementW:Disconnect() conns.cementW = nil end
+			if conns.cementL then conns.cementL:Disconnect() conns.cementL = nil end
+			restore(origC)
+			if origLight then
+				for k, v in pairs(origLight) do pcall(function() Lighting[k] = v end) end
+			end
+			if origQuality then pcall(function() settings().Rendering.QualityLevel = origQuality end) end
+		end
+	end
+
+	-- ===== 2. FIX LAG MANH =====
+	-- Chieu skill bien mat han, bau troi / may / khi quyen / texture bo het.
+	-- Part, nha, duong, vat can giu nguyen => van thay duong, khong xuyen tuong.
+	local function cleanInst(d, isNew)
+		local cls = d.ClassName
+		if PARTICLES[cls] then
+			if isNew then d:Destroy() else put(origF, d, "Enabled", false) end
+		elseif LIGHTS[cls] or POST[cls] then
+			put(origF, d, "Enabled", false)
+		elseif cls == "Explosion" then
+			put(origF, d, "Visible", false)
+		elseif cls == "Decal" or cls == "Texture" then
+			if not isCharacterPart(d) then put(origF, d, "Transparency", 1) end
+		elseif cls == "Atmosphere" then
+			put(origF, d, "Density", 0)
+			put(origF, d, "Haze", 0)
+			put(origF, d, "Glare", 0)
+		elseif cls == "Sky" then
+			put(origF, d, "CelestialBodiesShown", false)
+			put(origF, d, "StarCount", 0)
+		elseif cls == "Clouds" then
+			put(origF, d, "Enabled", false)
+		elseif cls == "MeshPart" then
+			if not isCharacterPart(d) then put(origF, d, "TextureID", "") end
+		elseif cls == "SpecialMesh" then
+			if not isCharacterPart(d) then put(origF, d, "TextureId", "") end
+		end
+	end
+
+	local function setClean(on)
+		if on then
+			conns.cleanW = workspace.DescendantAdded:Connect(function(d)
+				task.defer(pcall, cleanInst, d, true)
+			end)
+			conns.cleanL = Lighting.DescendantAdded:Connect(function(d)
+				task.defer(pcall, cleanInst, d, true)
+			end)
+			-- thu muc Effects cua game: huy moi thu moi sinh ra khi chieu
+			local fxFolder = workspace:FindFirstChild("Effects")
+			if fxFolder then
+				fxFolderConn = fxFolder.ChildAdded:Connect(function(c)
+					task.defer(function() pcall(function() c:Destroy() end) end)
+				end)
+			end
+			local terrain = workspace:FindFirstChildOfClass("Terrain")
+			if terrain then
+				pcall(function()
+					put(origF, terrain, "WaterTransparency", 1)
+					put(origF, terrain, "WaterWaveSize", 0)
+				end)
+			end
+			task.spawn(sweep, workspace, function(d) cleanInst(d, false) end)
+			task.spawn(sweep, Lighting,  function(d) cleanInst(d, false) end)
+		else
+			if conns.cleanW then conns.cleanW:Disconnect() conns.cleanW = nil end
+			if conns.cleanL then conns.cleanL:Disconnect() conns.cleanL = nil end
+			if fxFolderConn then fxFolderConn:Disconnect() fxFolderConn = nil end
+			restore(origF)
+		end
+	end
+
+	-- ===== 3. TREO MAY =====
+	local function setAfk(on)
+		pcall(function() RunService:Set3dRenderingEnabled(not on) end)
+		if setfpscap then pcall(setfpscap, on and 12 or 60) end
+	end
+
+	conns.idle = lp.Idled:Connect(function()
+		VirtualUser:CaptureController()
+		VirtualUser:ClickButton2(Vector2.new(0, 0))
+	end)
+
+	-- ===== UI =====
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "RolloFixLag"
+	gui.ResetOnSpawn = false
+	gui.IgnoreGuiInset = true
+	gui.DisplayOrder = 999999
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+	local mounted = false
+	if gethui then
+		mounted = pcall(function() gui.Parent = gethui() end) and gui.Parent ~= nil
+	end
+	if not mounted then
+		mounted = pcall(function() gui.Parent = game:GetService("CoreGui") end) and gui.Parent ~= nil
+	end
+	if not mounted then
+		gui.Parent = lp:WaitForChild("PlayerGui")
+	end
+
+	local frame = Instance.new("Frame")
+	frame.Size = UDim2.fromOffset(240, 236)
+	frame.Position = UDim2.new(0, 60, 0.5, -118)
+	frame.BackgroundColor3 = Color3.fromRGB(24, 24, 28)
+	frame.BorderSizePixel = 0
+	frame.Parent = gui
+	Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 10)
+
+	local title = Instance.new("TextLabel")
+	title.Size = UDim2.new(1, 0, 0, 34)
+	title.BackgroundTransparency = 1
+	title.Text = "ROLLO FIX LAG  (keo de di chuyen)"
+	title.Font = Enum.Font.GothamBold
+	title.TextSize = 12
+	title.TextColor3 = Color3.fromRGB(235, 235, 240)
+	title.Parent = frame
+
+	local OFF = Color3.fromRGB(52, 52, 60)
+	local ON  = Color3.fromRGB(46, 160, 98)
+
+	local function makeButton(label, y, onToggle)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.new(1, -24, 0, 38)
+		b.Position = UDim2.new(0, 12, 0, y)
+		b.BackgroundColor3 = OFF
+		b.BorderSizePixel = 0
+		b.Font = Enum.Font.GothamMedium
+		b.TextSize = 13
+		b.TextColor3 = Color3.fromRGB(235, 235, 240)
+		b.Text = label .. "  [TAT]"
+		b.Parent = frame
+		Instance.new("UICorner", b).CornerRadius = UDim.new(0, 8)
+		local state = false
+		b.MouseButton1Click:Connect(function()
+			state = not state
+			b.BackgroundColor3 = state and ON or OFF
+			b.Text = label .. (state and "  [BAT]" or "  [TAT]")
+			local ok, err = pcall(onToggle, state)
+			if not ok then notify("Rollo loi", tostring(err):sub(1, 90)) end
+		end)
+	end
+
+	makeButton("1. Do hoa xi mang",    42,  setCement)
+	makeButton("2. Fix lag manh",      88,  setClean)
+	makeButton("3. Treo may (tat 3D)", 134, setAfk)
+
+	local fpsLabel = Instance.new("TextLabel")
+	fpsLabel.Size = UDim2.new(1, -24, 0, 24)
+	fpsLabel.Position = UDim2.new(0, 12, 0, 182)
+	fpsLabel.BackgroundTransparency = 1
+	fpsLabel.Font = Enum.Font.Gotham
+	fpsLabel.TextSize = 13
+	fpsLabel.TextColor3 = Color3.fromRGB(150, 220, 170)
+	fpsLabel.Text = "FPS: ..."
+	fpsLabel.Parent = frame
+
+	local hint = Instance.new("TextLabel")
+	hint.Size = UDim2.new(1, -24, 0, 24)
+	hint.Position = UDim2.new(0, 12, 0, 206)
+	hint.BackgroundTransparency = 1
+	hint.Font = Enum.Font.Gotham
+	hint.TextSize = 11
+	hint.TextColor3 = Color3.fromRGB(150, 150, 160)
+	hint.Text = "Nut tron R: an/hien menu"
+	hint.Parent = frame
+
+	-- nut tron R cho dien thoai
+	local bubble = Instance.new("TextButton")
+	bubble.Size = UDim2.fromOffset(40, 40)
+	bubble.Position = UDim2.new(0, 10, 0.5, -118)
+	bubble.BackgroundColor3 = Color3.fromRGB(46, 160, 98)
+	bubble.BorderSizePixel = 0
+	bubble.Text = "R"
+	bubble.Font = Enum.Font.GothamBold
+	bubble.TextSize = 18
+	bubble.TextColor3 = Color3.new(1, 1, 1)
+	bubble.Parent = gui
+	Instance.new("UICorner", bubble).CornerRadius = UDim.new(1, 0)
+	bubble.MouseButton1Click:Connect(function() frame.Visible = not frame.Visible end)
+
+	-- keo tha (chuot + cam ung)
+	local dragging, dragStart, startPos
+	title.InputBegan:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton1
+			or i.UserInputType == Enum.UserInputType.Touch then
+			dragging, dragStart, startPos = true, i.Position, frame.Position
+			i.Changed:Connect(function()
+				if i.UserInputState == Enum.UserInputState.End then dragging = false end
+			end)
+		end
+	end)
+	conns.dragMove = UserInputService.InputChanged:Connect(function(i)
+		if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement
+			or i.UserInputType == Enum.UserInputType.Touch) then
+			local d = i.Position - dragStart
+			frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X,
+				startPos.Y.Scale, startPos.Y.Offset + d.Y)
+		end
+	end)
+	conns.key = UserInputService.InputBegan:Connect(function(i, gp)
+		if not gp and i.KeyCode == Enum.KeyCode.RightControl then
+			frame.Visible = not frame.Visible
+		end
+	end)
+
+	-- dong ho FPS
+	local acc, frames = 0, 0
+	conns.fps = RunService.Heartbeat:Connect(function(dt)
+		acc += dt
+		frames += 1
+		if acc >= 0.5 then
+			fpsLabel.Text = "FPS: " .. math.floor(frames / acc + 0.5)
+			acc, frames = 0, 0
+		end
+	end)
+
+	local handle = {}
+	function handle.Destroy()
+		pcall(setAfk, false)
+		pcall(setClean, false)
+		pcall(setCement, false)
+		for _, c in pairs(conns) do pcall(function() c:Disconnect() end) end
+		gui:Destroy()
+	end
+	if getgenv then getgenv().RolloFixLag = handle end
+
+	notify("Rollo Fix Lag", "Da chay. Bam nut tron R neu khong thay menu.")
+end
+
+local ok, err = pcall(main)
+if not ok then
+	warn("[RolloFixLag] " .. tostring(err))
+	notify("Rollo Fix Lag loi", tostring(err):sub(1, 100))
+end
