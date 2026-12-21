@@ -1,0 +1,1018 @@
+-- LightGumball | Fix Lag 50/70/100 + Shader bau troi + FPS tren man hinh
+local Players          = game:GetService("Players")
+local Lighting         = game:GetService("Lighting")
+local RunService       = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local VirtualUser      = game:GetService("VirtualUser")
+local StarterGui       = game:GetService("StarterGui")
+local TweenService     = game:GetService("TweenService")
+local Stats            = game:GetService("Stats")
+
+local lp = Players.LocalPlayer
+while not lp do task.wait() lp = Players.LocalPlayer end
+
+local function notify(title, text)
+	pcall(function()
+		StarterGui:SetCore("SendNotification", { Title = title, Text = text, Duration = 6 })
+	end)
+end
+
+local function main()
+	if getgenv and getgenv().LightGumball then
+		pcall(function() getgenv().LightGumball.Destroy() end)
+	end
+
+	local weak = { __mode = "k" }
+	local origC = setmetatable({}, weak) -- 50%
+	local origF = setmetatable({}, weak) -- 70%
+	local origW = setmetatable({}, weak) -- 100%
+	local origSky = setmetatable({}, weak)
+	local origTerrain = {}
+	local origLight, origQuality, origDetail, origShaderLight
+	local conns = {}
+	local shaderChoice
+	local active = { cement = false, clean = false, wipe = false }
+
+	local function put(store, inst, prop, val)
+		local rec = store[inst]
+		if not rec then rec = {} store[inst] = rec end
+		if rec[prop] == nil then rec[prop] = inst[prop] end
+		inst[prop] = val
+	end
+
+	local function restore(store)
+		for inst, rec in pairs(store) do
+			for prop, v in pairs(rec) do
+				pcall(function() inst[prop] = v end)
+			end
+			store[inst] = nil
+		end
+	end
+
+	-- ===== HANG DOI: moi khung hinh chi xu ly toi da ~3ms, khong gay khung hinh dung =====
+	local qf, qa, qb = {}, {}, {}
+	local qHead, qTail = 1, 0
+	local function enqueue(fn, a, b)
+		qTail += 1
+		qf[qTail], qa[qTail], qb[qTail] = fn, a, b
+	end
+	conns.pump = RunService.Heartbeat:Connect(function()
+		if qHead > qTail then return end
+		local t0 = os.clock()
+		while qHead <= qTail do
+			local f, a, b = qf[qHead], qa[qHead], qb[qHead]
+			qf[qHead], qa[qHead], qb[qHead] = nil, nil, nil
+			qHead += 1
+			pcall(f, a, b)
+			if os.clock() - t0 > 0.003 then break end
+		end
+		if qHead > qTail then qHead, qTail = 1, 0 end
+	end)
+
+	-- quet sau mot thu muc, chia nho theo thoi gian
+	local function sweepAsync(roots, fn, mode)
+		task.spawn(function()
+			for _, root in ipairs(roots) do
+				if not active[mode] then return end
+				local list = root:GetDescendants()
+				local i, n = 1, #list
+				while i <= n do
+					if not active[mode] then return end
+					local t0 = os.clock()
+					while i <= n and os.clock() - t0 < 0.003 do
+						pcall(fn, list[i])
+						i += 1
+					end
+					RunService.Heartbeat:Wait()
+				end
+			end
+		end)
+	end
+
+	-- ===== phan loai =====
+	local POST = {
+		BloomEffect = true, BlurEffect = true, ColorCorrectionEffect = true,
+		SunRaysEffect = true, DepthOfFieldEffect = true,
+	}
+	local LIGHTS = { PointLight = true, SpotLight = true, SurfaceLight = true, Highlight = true }
+	local PARTICLES = { ParticleEmitter = true, Trail = true, Beam = true,
+		Fire = true, Smoke = true, Sparkles = true }
+	local EFFECT_CLASSES = { Explosion = true }
+	for k in pairs(PARTICLES) do EFFECT_CLASSES[k] = true end
+	for k in pairs(LIGHTS) do EFFECT_CLASSES[k] = true end
+	for k in pairs(POST) do EFFECT_CLASSES[k] = true end
+	local PART_CLASSES = {
+		Part = true, MeshPart = true, WedgePart = true, CornerWedgePart = true,
+		TrussPart = true, UnionOperation = true, NegateOperation = true,
+	}
+	local GRAY_CLASSES = { SpecialMesh = true, Decal = true, Texture = true }
+	for k in pairs(EFFECT_CLASSES) do GRAY_CLASSES[k] = true end
+	for k in pairs(PART_CLASSES) do GRAY_CLASSES[k] = true end
+	local WIPE_CLASSES = { SurfaceGui = true, BillboardGui = true, Decal = true, Texture = true }
+	for k in pairs(EFFECT_CLASSES) do WIPE_CLASSES[k] = true end
+	for k in pairs(PART_CLASSES) do WIPE_CLASSES[k] = true end
+
+	local CHAR_ROOTS = { Characters = true, Enemies = true }
+	local function isCharacterPart(inst)
+		local top = inst
+		while top.Parent and top.Parent ~= workspace do top = top.Parent end
+		if CHAR_ROOTS[top.Name] then return true end
+		if lp.Character and inst:IsDescendantOf(lp.Character) then return true end
+		return top:FindFirstChildOfClass("Humanoid") ~= nil
+	end
+
+	-- vung chua chieu: workspace.Effects (va part moi sinh trong _WorldOrigin)
+	local function inSkillZone(d, isNew)
+		local p = d.Parent
+		while p and p ~= workspace do
+			local n = p.Name
+			if n == "Effects" then return true end
+			if n == "_WorldOrigin" then
+				return isNew and (d:FindFirstAncestor("Locations") == nil)
+			end
+			p = p.Parent
+		end
+		return false
+	end
+
+	local function hookEffects(key, onDescendant, onChild)
+		local function bind(folder)
+			if onDescendant then conns[key .. "D"] = folder.DescendantAdded:Connect(onDescendant) end
+			if onChild then conns[key .. "C"] = folder.ChildAdded:Connect(onChild) end
+		end
+		local f = workspace:FindFirstChild("Effects")
+		if f then bind(f) end
+		conns[key .. "W"] = workspace.ChildAdded:Connect(function(c)
+			if c.Name == "Effects" then
+				if conns[key .. "D"] then conns[key .. "D"]:Disconnect() conns[key .. "D"] = nil end
+				if conns[key .. "C"] then conns[key .. "C"]:Disconnect() conns[key .. "C"] = nil end
+				bind(c)
+			end
+		end)
+	end
+	local function unhook(key)
+		for _, s in ipairs({ "D", "C", "W" }) do
+			local c = conns[key .. s]
+			if c then c:Disconnect() conns[key .. s] = nil end
+		end
+	end
+
+	-- ===== FFLAG PC (nut 1 va nut 2) =====
+	local FFLAG_LIST = {
+		{ "RenderTextureTotalBudgetCount",        "0",     "int"  },
+		{ "CSGLevelOfDetailSwitchingDistance",    "0",     "int"  },
+		{ "CSGLevelOfDetailSwitchingDistanceL12", "0",     "int"  },
+		{ "CSGLevelOfDetailSwitchingDistanceL23", "0",     "int"  },
+		{ "CSGLevelOfDetailSwitchingDistanceL34", "0",     "int"  },
+		{ "HandleAltEnterFullscreenManually",     "False", "bool" },
+		{ "DebugSkyGray",                         "True",  "bool" },
+		{ "DebugDisplayFPS",                      "True",  "bool" },
+	}
+	local PREFIX = { int = { "DFInt", "FInt" }, bool = { "DFFlag", "FFlag" } }
+	local origFlags = {}
+	local fflagUsers = {}
+
+	local function setFFlags(name, on)
+		fflagUsers[name] = on or nil
+		if not setfflag then return end
+		if next(fflagUsers) then
+			for _, f in ipairs(FFLAG_LIST) do
+				local names = { f[1] }
+				for _, p in ipairs(PREFIX[f[3]]) do table.insert(names, p .. f[1]) end
+				for _, n in ipairs(names) do
+					if getfflag and origFlags[n] == nil then
+						local ok, v = pcall(getfflag, n)
+						if ok and v ~= nil and v ~= "" then origFlags[n] = tostring(v) end
+					end
+					pcall(setfflag, n, f[2])
+				end
+			end
+		else
+			for n, v in pairs(origFlags) do pcall(setfflag, n, v) end
+			origFlags = {}
+		end
+	end
+
+	local function fidelity(store, d)
+		if d:IsA("MeshPart") or d:IsA("PartOperation") then
+			put(store, d, "RenderFidelity", Enum.RenderFidelity.Performance)
+		end
+	end
+
+	-- ===== SHADER: 7 bau troi =====
+	local SHADERS = {
+		day    = { clock = 14, bright = 2,   sky = Color3.fromRGB(135, 185, 235),
+		           amb = Color3.fromRGB(150, 150, 155), out = Color3.fromRGB(170, 170, 175) },
+		night  = { clock = 0,  bright = 1,   sky = Color3.fromRGB(16, 20, 42),
+		           amb = Color3.fromRGB(45, 50, 80),    out = Color3.fromRGB(50, 55, 90) },
+		gray   = { clock = 12, bright = 1.5, sky = Color3.fromRGB(110, 110, 115),
+		           amb = Color3.fromRGB(120, 120, 125), out = Color3.fromRGB(125, 125, 130) },
+		purple = { clock = 18, bright = 1.6, sky = Color3.fromRGB(125, 62, 205),
+		           amb = Color3.fromRGB(95, 65, 140),   out = Color3.fromRGB(120, 78, 175) },
+		red    = { clock = 18, bright = 1.6, sky = Color3.fromRGB(190, 38, 52),
+		           amb = Color3.fromRGB(140, 70, 70),   out = Color3.fromRGB(170, 85, 85) },
+		blue   = { clock = 14, bright = 1.8, sky = Color3.fromRGB(45, 105, 235),
+		           amb = Color3.fromRGB(80, 100, 150),  out = Color3.fromRGB(95, 120, 175) },
+		yellow = { clock = 16, bright = 1.8, sky = Color3.fromRGB(240, 200, 60),
+		           amb = Color3.fromRGB(150, 135, 85),  out = Color3.fromRGB(175, 158, 100) },
+	}
+	local SHADER_ORDER = {
+		{ "day", "Sang" }, { "night", "Dem" }, { "gray", "Xam" },
+		{ "purple", "Tim" }, { "red", "Do" }, { "blue", "Xanh" }, { "yellow", "Vang" },
+	}
+
+	local PRIORITY = { "wipe", "clean" }
+	local COLOR_TERRAIN = {
+		clean = Color3.fromRGB(118, 118, 122),
+		wipe  = Color3.fromRGB(105, 105, 110),
+	}
+	local COLOR_SKY = {
+		clean = Color3.fromRGB(125, 125, 130),
+		wipe  = Color3.fromRGB(105, 105, 110),
+	}
+	local terrainUsers, skyUsers = {}, {}
+	local skyMade
+
+	local function pick(users)
+		for _, n in ipairs(PRIORITY) do
+			if users[n] then return users[n] end
+		end
+	end
+
+	local function skyColor()
+		if shaderChoice then return SHADERS[shaderChoice].sky end
+		return pick(skyUsers)
+	end
+
+	local function fxGray()
+		return skyColor() or Color3.fromRGB(150, 146, 142)
+	end
+
+	local function applyTerrain()
+		local terrain = workspace:FindFirstChildOfClass("Terrain")
+		if not terrain then return end
+		local color = pick(terrainUsers)
+		for _, mat in ipairs(Enum.Material:GetEnumItems()) do
+			pcall(function()
+				if color then
+					if not origTerrain[mat] then origTerrain[mat] = terrain:GetMaterialColor(mat) end
+					terrain:SetMaterialColor(mat, color)
+				elseif origTerrain[mat] then
+					terrain:SetMaterialColor(mat, origTerrain[mat])
+					origTerrain[mat] = nil
+				end
+			end)
+		end
+		pcall(function()
+			if color then
+				put(origSky, terrain, "WaterColor", color)
+				put(origSky, terrain, "WaterTransparency", 0.2)
+				put(origSky, terrain, "WaterWaveSize", 0)
+				put(origSky, terrain, "WaterWaveSpeed", 0)
+				put(origSky, terrain, "WaterReflectance", 0)
+			end
+		end)
+	end
+
+	local applySky
+	local function skyHook(d)
+		if d == skyMade then return end
+		if d:IsA("Atmosphere") or d:IsA("Sky") or d:IsA("Clouds") then task.defer(applySky) end
+	end
+
+	-- Atmosphere Density 1 + Offset 1 phu kin bau troi bang mot mau
+	applySky = function()
+		local color = skyColor()
+		if color then
+			local atmos = {}
+			for _, c in ipairs(Lighting:GetChildren()) do
+				if c:IsA("Atmosphere") then table.insert(atmos, c) end
+			end
+			if #atmos == 0 then
+				skyMade = Instance.new("Atmosphere")
+				skyMade.Parent = Lighting
+				atmos[1] = skyMade
+			end
+			for _, a in ipairs(atmos) do
+				put(origSky, a, "Density", 1)
+				put(origSky, a, "Offset", 1)
+				put(origSky, a, "Color", color)
+				put(origSky, a, "Decay", color)
+				put(origSky, a, "Glare", 0)
+				put(origSky, a, "Haze", 0)
+			end
+			for _, c in ipairs(Lighting:GetChildren()) do
+				if c:IsA("Sky") then
+					put(origSky, c, "CelestialBodiesShown", false)
+					put(origSky, c, "StarCount", 0)
+				elseif c:IsA("Clouds") then
+					put(origSky, c, "Enabled", false)
+				end
+			end
+			if not conns.skyAdd then
+				conns.skyAdd = Lighting.ChildAdded:Connect(skyHook)
+			end
+		else
+			if conns.skyAdd then conns.skyAdd:Disconnect() conns.skyAdd = nil end
+			restore(origSky)
+			if skyMade then skyMade:Destroy() skyMade = nil end
+		end
+	end
+
+	local function applyShaderLight()
+		local s = shaderChoice and SHADERS[shaderChoice]
+		if s then
+			origShaderLight = origShaderLight or {
+				ClockTime = Lighting.ClockTime, Brightness = Lighting.Brightness,
+				Ambient = Lighting.Ambient, OutdoorAmbient = Lighting.OutdoorAmbient,
+			}
+			Lighting.ClockTime = s.clock
+			Lighting.Brightness = s.bright
+			Lighting.Ambient = s.amb
+			Lighting.OutdoorAmbient = s.out
+			if not conns.clock then
+				conns.clock = Lighting:GetPropertyChangedSignal("ClockTime"):Connect(function()
+					local c = shaderChoice and SHADERS[shaderChoice]
+					if c and Lighting.ClockTime ~= c.clock then Lighting.ClockTime = c.clock end
+				end)
+			end
+		else
+			if conns.clock then conns.clock:Disconnect() conns.clock = nil end
+			if origShaderLight then
+				for k, v in pairs(origShaderLight) do pcall(function() Lighting[k] = v end) end
+				origShaderLight = nil
+			end
+		end
+	end
+
+	local function setSurface(name, on)
+		terrainUsers[name] = on and COLOR_TERRAIN[name] or nil
+		skyUsers[name]     = on and COLOR_SKY[name] or nil
+		applyTerrain()
+		applySky()
+	end
+
+	local gfxUsers = {}
+	local function setGfx(name, on)
+		gfxUsers[name] = on or nil
+		if next(gfxUsers) then
+			origLight = origLight or {
+				GlobalShadows = Lighting.GlobalShadows,
+				FogEnd = Lighting.FogEnd,
+				EnvironmentDiffuseScale = Lighting.EnvironmentDiffuseScale,
+				EnvironmentSpecularScale = Lighting.EnvironmentSpecularScale,
+			}
+			Lighting.GlobalShadows = false
+			Lighting.FogEnd = 9e9
+			pcall(function() Lighting.EnvironmentDiffuseScale = 0 end)
+			pcall(function() Lighting.EnvironmentSpecularScale = 0 end)
+			pcall(function() origQuality = origQuality or settings().Rendering.QualityLevel end)
+			pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel.Level01 end)
+			pcall(function() origDetail = origDetail or settings().Rendering.MeshPartDetailLevel end)
+			pcall(function() settings().Rendering.MeshPartDetailLevel = Enum.MeshPartDetailLevel.Level04 end)
+		else
+			if origLight then
+				for k, v in pairs(origLight) do pcall(function() Lighting[k] = v end) end
+				origLight = nil
+			end
+			if origQuality then
+				pcall(function() settings().Rendering.QualityLevel = origQuality end)
+				origQuality = nil
+			end
+			if origDetail then
+				pcall(function() settings().Rendering.MeshPartDetailLevel = origDetail end)
+				origDetail = nil
+			end
+		end
+	end
+
+	-- ===== 1. 50%: giu lai ~20% chieu (mo, nho, vuong xam) de nhan ra =====
+	local keepTick = 0
+	local function keepOne() -- cu 5 vat thi giu 1
+		keepTick = (keepTick + 1) % 5
+		return keepTick == 0
+	end
+
+	local function scaleSeq(seq, k)
+		local pts = {}
+		for i, kp in ipairs(seq.Keypoints) do
+			pts[i] = NumberSequenceKeypoint.new(kp.Time, kp.Value * k, kp.Envelope * k)
+		end
+		return NumberSequence.new(pts)
+	end
+
+	local function squareInst(d)
+		if not active.cement then return end
+		local cls = d.ClassName
+		if cls == "ParticleEmitter" then
+			if origC[d] then return end
+			put(origC, d, "Texture", "")
+			put(origC, d, "Color", ColorSequence.new(fxGray()))
+			put(origC, d, "LightEmission", 0)
+			put(origC, d, "Rate", d.Rate * 0.2)
+			put(origC, d, "Size", scaleSeq(d.Size, 0.6))
+			put(origC, d, "Transparency", NumberSequence.new(0.75))
+		elseif cls == "Trail" then
+			if origC[d] then return end
+			put(origC, d, "Texture", "")
+			put(origC, d, "Color", ColorSequence.new(fxGray()))
+			put(origC, d, "LightEmission", 0)
+			put(origC, d, "Lifetime", d.Lifetime * 0.5)
+			put(origC, d, "Transparency", NumberSequence.new(0.8))
+		elseif cls == "Beam" then
+			if origC[d] then return end
+			put(origC, d, "Texture", "")
+			put(origC, d, "Color", ColorSequence.new(fxGray()))
+			put(origC, d, "LightEmission", 0)
+			put(origC, d, "Transparency", NumberSequence.new(0.8))
+		elseif cls == "Fire" or cls == "Smoke" or cls == "Sparkles" then
+			if origC[d] then return end
+			if not keepOne() then put(origC, d, "Enabled", false) end
+		elseif LIGHTS[cls] or POST[cls] then
+			put(origC, d, "Enabled", false)
+		elseif cls == "Explosion" then
+			put(origC, d, "Visible", false)
+		end
+	end
+
+	local function squareZone(d)
+		if not active.cement then return end
+		local cls = d.ClassName
+		if PART_CLASSES[cls] then
+			if origC[d] then return end
+			put(origC, d, "CastShadow", false)
+			if keepOne() then
+				put(origC, d, "Material", Enum.Material.SmoothPlastic)
+				put(origC, d, "Reflectance", 0)
+				put(origC, d, "Color", fxGray())
+				if cls == "MeshPart" then put(origC, d, "TextureID", "") end
+			else
+				put(origC, d, "LocalTransparencyModifier", 1)
+			end
+		elseif cls == "SpecialMesh" then
+			put(origC, d, "MeshType", Enum.MeshType.Brick)
+			put(origC, d, "TextureId", "")
+		elseif cls == "Decal" or cls == "Texture" then
+			put(origC, d, "Transparency", 1)
+		end
+	end
+
+	local function setCement(on)
+		active.cement = on
+		if on then
+			setGfx("cement", true)
+			setFFlags("cement", true)
+			conns.cementW = workspace.DescendantAdded:Connect(function(d)
+				if EFFECT_CLASSES[d.ClassName] then enqueue(squareInst, d) end
+			end)
+			conns.cementL = Lighting.DescendantAdded:Connect(function(d)
+				if EFFECT_CLASSES[d.ClassName] then enqueue(squareInst, d) end
+			end)
+			hookEffects("cementE", function(d)
+				if not EFFECT_CLASSES[d.ClassName] then enqueue(squareZone, d) end
+			end)
+			-- chi quet noi co chieu va nhan vat, khong quet ca map
+			local roots, zoneRoots = { Lighting }, {}
+			for _, n in ipairs({ "Characters", "Enemies" }) do
+				local f = workspace:FindFirstChild(n)
+				if f then table.insert(roots, f) end
+			end
+			local fx = workspace:FindFirstChild("Effects")
+			if fx then table.insert(zoneRoots, fx) end
+			sweepAsync(roots, squareInst, "cement")
+			sweepAsync(zoneRoots, function(d)
+				if EFFECT_CLASSES[d.ClassName] then squareInst(d) else squareZone(d) end
+			end, "cement")
+		else
+			if conns.cementW then conns.cementW:Disconnect() conns.cementW = nil end
+			if conns.cementL then conns.cementL:Disconnect() conns.cementL = nil end
+			unhook("cementE")
+			restore(origC)
+			setFFlags("cement", false)
+			setGfx("cement", false)
+		end
+	end
+
+	-- ===== 2. 70%: XOA HET chieu (kiem, sung, trai), moi thu xam =====
+	local function grayInst(d, isNew)
+		if not active.clean then return end
+		local cls = d.ClassName
+		if cls == "ParticleEmitter" then
+			if isNew then d:Destroy() return end
+			put(origF, d, "Enabled", false)
+			put(origF, d, "Rate", 0)
+			put(origF, d, "Transparency", NumberSequence.new(1)) -- chan ca :Emit()
+		elseif cls == "Trail" or cls == "Beam" then
+			if isNew then d:Destroy() return end
+			put(origF, d, "Enabled", false)
+			put(origF, d, "Transparency", NumberSequence.new(1))
+		elseif cls == "Fire" or cls == "Smoke" or cls == "Sparkles" then
+			if isNew then d:Destroy() else put(origF, d, "Enabled", false) end
+		elseif LIGHTS[cls] or POST[cls] then
+			put(origF, d, "Enabled", false)
+		elseif cls == "Explosion" then
+			put(origF, d, "Visible", false)
+		elseif PART_CLASSES[cls] then
+			if inSkillZone(d, isNew) then
+				put(origF, d, "LocalTransparencyModifier", 1)
+				put(origF, d, "CastShadow", false)
+				return
+			end
+			if isCharacterPart(d) then return end
+			fidelity(origF, d)
+			put(origF, d, "Material", Enum.Material.SmoothPlastic)
+			put(origF, d, "Reflectance", 0)
+			put(origF, d, "CastShadow", false)
+			local _, _, v = d.Color:ToHSV()
+			put(origF, d, "Color", Color3.fromHSV(0, 0, v * 0.85))
+			if cls == "MeshPart" then put(origF, d, "TextureID", "") end
+		elseif cls == "SpecialMesh" then
+			if not isCharacterPart(d) then put(origF, d, "TextureId", "") end
+		elseif cls == "Decal" or cls == "Texture" then
+			if not isCharacterPart(d) then put(origF, d, "Transparency", 1) end
+		end
+	end
+
+	local function destroyChild(c)
+		task.defer(function() pcall(function() c:Destroy() end) end)
+	end
+
+	local function setClean(on)
+		active.clean = on
+		if on then
+			setGfx("clean", true)
+			setFFlags("clean", true)
+			setSurface("clean", true)
+			conns.cleanW = workspace.DescendantAdded:Connect(function(d)
+				if GRAY_CLASSES[d.ClassName] then enqueue(grayInst, d, true) end
+			end)
+			conns.cleanL = Lighting.DescendantAdded:Connect(function(d)
+				if GRAY_CLASSES[d.ClassName] then enqueue(grayInst, d, true) end
+			end)
+			hookEffects("cleanE", nil, destroyChild)
+			local fx = workspace:FindFirstChild("Effects")
+			if fx then
+				for _, c in ipairs(fx:GetChildren()) do destroyChild(c) end
+			end
+			pcall(function() sethiddenproperty(workspace:FindFirstChildOfClass("Terrain"), "Decoration", false) end)
+			sweepAsync({ workspace, Lighting }, function(d)
+				if GRAY_CLASSES[d.ClassName] then grayInst(d, false) end
+			end, "clean")
+		else
+			if conns.cleanW then conns.cleanW:Disconnect() conns.cleanW = nil end
+			if conns.cleanL then conns.cleanL:Disconnect() conns.cleanL = nil end
+			unhook("cleanE")
+			restore(origF)
+			setSurface("clean", false)
+			setFFlags("clean", false)
+			setGfx("clean", false)
+		end
+	end
+
+	-- ===== 3. 100%: xoa map, nha, chieu, nguoi, quai. FPS cap 60 =====
+	local function wipeInst(d, isNew)
+		if not active.wipe then return end
+		local cls = d.ClassName
+		if PART_CLASSES[cls] then
+			if lp.Character and d:IsDescendantOf(lp.Character) then return end
+			put(origW, d, "LocalTransparencyModifier", 1)
+		elseif PARTICLES[cls] then
+			if isNew then d:Destroy() else put(origW, d, "Enabled", false) end
+		elseif LIGHTS[cls] or POST[cls] then
+			put(origW, d, "Enabled", false)
+		elseif cls == "Decal" or cls == "Texture" then
+			put(origW, d, "Transparency", 1)
+		elseif cls == "SurfaceGui" or cls == "BillboardGui" then
+			put(origW, d, "Enabled", false)
+		elseif cls == "Explosion" then
+			put(origW, d, "Visible", false)
+		end
+	end
+
+	local function setWipe(on)
+		active.wipe = on
+		if on then
+			setGfx("wipe", true)
+			setSurface("wipe", true)
+			pcall(function() sethiddenproperty(workspace:FindFirstChildOfClass("Terrain"), "Decoration", false) end)
+			conns.wipeW = workspace.DescendantAdded:Connect(function(d)
+				if WIPE_CLASSES[d.ClassName] then enqueue(wipeInst, d, true) end
+			end)
+			hookEffects("wipeE", nil, destroyChild)
+			conns.wipeChar = lp.CharacterAdded:Connect(function(ch)
+				task.wait(0.5)
+				for _, p in ipairs(ch:GetDescendants()) do
+					if p:IsA("BasePart") then
+						pcall(function() p.LocalTransparencyModifier = 0 end)
+						origW[p] = nil
+					end
+				end
+			end)
+			sweepAsync({ workspace }, function(d)
+				if WIPE_CLASSES[d.ClassName] then wipeInst(d, false) end
+			end, "wipe")
+			if setfpscap then pcall(setfpscap, 60) end
+		else
+			if conns.wipeW then conns.wipeW:Disconnect() conns.wipeW = nil end
+			if conns.wipeChar then conns.wipeChar:Disconnect() conns.wipeChar = nil end
+			unhook("wipeE")
+			restore(origW)
+			setSurface("wipe", false)
+			setGfx("wipe", false)
+		end
+	end
+
+	conns.idle = lp.Idled:Connect(function()
+		VirtualUser:CaptureController()
+		VirtualUser:ClickButton2(Vector2.new(0, 0))
+	end)
+
+	-- ===== UI TIM =====
+	local ACCENT   = Color3.fromRGB(157, 92, 255)
+	local ACCENT_D = Color3.fromRGB(28, 14, 52)
+	local PANEL    = Color3.fromRGB(22, 15, 36)
+	local HEAD     = Color3.fromRGB(34, 22, 58)
+	local ROW      = Color3.fromRGB(42, 30, 68)
+	local TRACKOFF = Color3.fromRGB(78, 64, 112)
+	local TEXT     = Color3.fromRGB(242, 238, 252)
+	local MUTED    = Color3.fromRGB(172, 160, 205)
+
+	local function mount(g)
+		g.ResetOnSpawn = false
+		g.IgnoreGuiInset = true
+		g.DisplayOrder = 999999
+		g.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+		local ok = false
+		if gethui then
+			ok = pcall(function() g.Parent = gethui() end) and g.Parent ~= nil
+		end
+		if not ok then
+			ok = pcall(function() g.Parent = game:GetService("CoreGui") end) and g.Parent ~= nil
+		end
+		if not ok then g.Parent = lp:WaitForChild("PlayerGui") end
+	end
+
+	local function round(inst, r)
+		local c = Instance.new("UICorner")
+		c.CornerRadius = UDim.new(0, r)
+		c.Parent = inst
+		return c
+	end
+	local function stroke(inst, color, t, tr)
+		local s = Instance.new("UIStroke")
+		s.Color = color
+		s.Thickness = t or 1
+		s.Transparency = tr or 0.4
+		s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+		s.Parent = inst
+		return s
+	end
+	local function label(parent, text, size, color, font, align)
+		local l = Instance.new("TextLabel")
+		l.BackgroundTransparency = 1
+		l.Text = text
+		l.TextSize = size
+		l.TextColor3 = color
+		l.Font = font or Enum.Font.Gotham
+		l.TextXAlignment = align or Enum.TextXAlignment.Left
+		l.Parent = parent
+		return l
+	end
+	local function pad(inst, t, b, l, r)
+		local p = Instance.new("UIPadding")
+		p.PaddingTop, p.PaddingBottom = UDim.new(0, t), UDim.new(0, b)
+		p.PaddingLeft, p.PaddingRight = UDim.new(0, l), UDim.new(0, r)
+		p.Parent = inst
+	end
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "LightGumball"
+	mount(gui)
+
+	local hudGui = Instance.new("ScreenGui")
+	hudGui.Name = "LightGumballHUD"
+	mount(hudGui)
+
+	local hud = Instance.new("TextLabel")
+	hud.Size = UDim2.fromOffset(132, 26)
+	hud.Position = UDim2.new(0.5, -66, 0, 4)
+	hud.BackgroundColor3 = ACCENT_D
+	hud.BackgroundTransparency = 0.15
+	hud.BorderSizePixel = 0
+	hud.Font = Enum.Font.GothamBold
+	hud.TextSize = 12
+	hud.TextColor3 = ACCENT
+	hud.Text = "FPS ..."
+	hud.Parent = hudGui
+	round(hud, 13)
+	stroke(hud, ACCENT, 1, 0.5)
+
+	local frame = Instance.new("Frame")
+	frame.Size = UDim2.fromOffset(290, 344)
+	frame.Position = UDim2.new(0, 60, 0.5, -172)
+	frame.BackgroundColor3 = PANEL
+	frame.BorderSizePixel = 0
+	frame.ClipsDescendants = true
+	frame.Parent = gui
+	round(frame, 16)
+	stroke(frame, ACCENT, 1.2, 0.45)
+	local grad = Instance.new("UIGradient")
+	grad.Rotation = 90
+	grad.Color = ColorSequence.new(Color3.fromRGB(36, 22, 62), Color3.fromRGB(20, 13, 33))
+	grad.Parent = frame
+
+	local header = Instance.new("Frame")
+	header.Size = UDim2.new(1, 0, 0, 44)
+	header.BackgroundColor3 = HEAD
+	header.BorderSizePixel = 0
+	header.Parent = frame
+
+	local dot = Instance.new("Frame")
+	dot.Size = UDim2.fromOffset(10, 10)
+	dot.Position = UDim2.new(0, 14, 0.5, -5)
+	dot.BackgroundColor3 = ACCENT
+	dot.BorderSizePixel = 0
+	dot.Parent = header
+	round(dot, 5)
+
+	local title = label(header, "LightGumball", 15, TEXT, Enum.Font.GothamBold)
+	title.Size = UDim2.new(1, -90, 0, 20)
+	title.Position = UDim2.new(0, 32, 0, 5)
+	local subtitle = label(header, "Fix Lag  |  keo de di chuyen", 10, MUTED)
+	subtitle.Size = UDim2.new(1, -90, 0, 14)
+	subtitle.Position = UDim2.new(0, 32, 0, 25)
+
+	local minBtn = Instance.new("TextButton")
+	minBtn.Size = UDim2.fromOffset(28, 28)
+	minBtn.Position = UDim2.new(1, -38, 0.5, -14)
+	minBtn.BackgroundColor3 = ROW
+	minBtn.BorderSizePixel = 0
+	minBtn.Text = "-"
+	minBtn.Font = Enum.Font.GothamBold
+	minBtn.TextSize = 18
+	minBtn.TextColor3 = TEXT
+	minBtn.Parent = header
+	round(minBtn, 8)
+	minBtn.MouseButton1Click:Connect(function() frame.Visible = false end)
+
+	local tabBar = Instance.new("Frame")
+	tabBar.Size = UDim2.new(1, -24, 0, 34)
+	tabBar.Position = UDim2.new(0, 12, 0, 52)
+	tabBar.BackgroundColor3 = ROW
+	tabBar.BorderSizePixel = 0
+	tabBar.Parent = frame
+	round(tabBar, 10)
+	pad(tabBar, 3, 3, 3, 3)
+	local tabList = Instance.new("UIListLayout")
+	tabList.FillDirection = Enum.FillDirection.Horizontal
+	tabList.Padding = UDim.new(0, 4)
+	tabList.Parent = tabBar
+
+	local function makePage()
+		local p = Instance.new("Frame")
+		p.Size = UDim2.new(1, -24, 1, -96)
+		p.Position = UDim2.new(0, 12, 0, 92)
+		p.BackgroundTransparency = 1
+		p.Parent = frame
+		local l = Instance.new("UIListLayout")
+		l.Padding = UDim.new(0, 8)
+		l.SortOrder = Enum.SortOrder.LayoutOrder
+		l.Parent = p
+		return p
+	end
+	local pageFix = makePage()
+	local pageShader = makePage()
+	pageShader.Visible = false
+
+	local tabButtons = {}
+	local function showTab(name)
+		pageFix.Visible = (name == "fix")
+		pageShader.Visible = (name == "shader")
+		for k, b in pairs(tabButtons) do
+			local isActive = (k == name)
+			TweenService:Create(b, TweenInfo.new(0.15), {
+				BackgroundColor3 = isActive and ACCENT or ROW,
+			}):Play()
+			b.TextColor3 = isActive and Color3.fromRGB(20, 8, 40) or TEXT
+		end
+	end
+	for _, t in ipairs({ { "fix", "Fix Lag" }, { "shader", "Shader" } }) do
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.new(0.5, -2, 1, 0)
+		b.BackgroundColor3 = ROW
+		b.BorderSizePixel = 0
+		b.Font = Enum.Font.GothamBold
+		b.TextSize = 12
+		b.TextColor3 = TEXT
+		b.Text = t[2]
+		b.Parent = tabBar
+		round(b, 8)
+		b.MouseButton1Click:Connect(function() showTab(t[1]) end)
+		tabButtons[t[1]] = b
+	end
+
+	local function makeToggle(parent, text, order, default, onToggle)
+		local row = Instance.new("Frame")
+		row.Size = UDim2.new(1, 0, 0, 44)
+		row.BackgroundColor3 = ROW
+		row.BorderSizePixel = 0
+		row.LayoutOrder = order
+		row.Parent = parent
+		round(row, 10)
+		stroke(row, ACCENT, 1, 0.8)
+
+		local l = label(row, text, 13, TEXT, Enum.Font.GothamMedium)
+		l.Size = UDim2.new(1, -74, 1, 0)
+		l.Position = UDim2.new(0, 14, 0, 0)
+
+		local track = Instance.new("Frame")
+		track.Size = UDim2.fromOffset(44, 24)
+		track.Position = UDim2.new(1, -56, 0.5, -12)
+		track.BackgroundColor3 = TRACKOFF
+		track.BorderSizePixel = 0
+		track.Parent = row
+		round(track, 12)
+
+		local knob = Instance.new("Frame")
+		knob.Size = UDim2.fromOffset(18, 18)
+		knob.Position = UDim2.new(0, 3, 0.5, -9)
+		knob.BackgroundColor3 = Color3.new(1, 1, 1)
+		knob.BorderSizePixel = 0
+		knob.Parent = track
+		round(knob, 9)
+
+		local btn = Instance.new("TextButton")
+		btn.Size = UDim2.new(1, 0, 1, 0)
+		btn.BackgroundTransparency = 1
+		btn.Text = ""
+		btn.ZIndex = 3
+		btn.Parent = row
+
+		local state = false
+		local function apply(s, silent)
+			state = s
+			local info = TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+			TweenService:Create(track, info, { BackgroundColor3 = state and ACCENT or TRACKOFF }):Play()
+			TweenService:Create(knob, info, {
+				Position = state and UDim2.new(1, -21, 0.5, -9) or UDim2.new(0, 3, 0.5, -9),
+			}):Play()
+			local ok, err = pcall(onToggle, state)
+			if not ok and not silent then notify("LightGumball loi", tostring(err):sub(1, 90)) end
+		end
+		btn.MouseButton1Click:Connect(function() apply(not state) end)
+		if default then apply(true, true) end
+	end
+
+	makeToggle(pageFix, "1. 50% con 20% chieu",   1, false, setCement)
+	makeToggle(pageFix, "2. 70% xoa het chieu",   2, false, setClean)
+	makeToggle(pageFix, "3. 100% xoa het (60fps)", 3, false, setWipe)
+	makeToggle(pageFix, "Hien FPS tren man hinh", 4, true, function(on) hud.Visible = on end)
+
+	local fixHint = label(pageFix, "Nut tron L: an/hien menu", 10, MUTED, Enum.Font.Gotham, Enum.TextXAlignment.Center)
+	fixHint.Size = UDim2.new(1, 0, 0, 16)
+	fixHint.LayoutOrder = 5
+
+	local shTitle = label(pageShader, "BAU TROI  (bam lai de tat)", 10, MUTED, Enum.Font.GothamMedium)
+	shTitle.Size = UDim2.new(1, 0, 0, 14)
+	shTitle.LayoutOrder = 1
+
+	local grid = Instance.new("Frame")
+	grid.Size = UDim2.new(1, 0, 0, 144)
+	grid.BackgroundTransparency = 1
+	grid.LayoutOrder = 2
+	grid.Parent = pageShader
+	local gl = Instance.new("UIGridLayout")
+	gl.CellSize = UDim2.new(1 / 3, -4, 0, 42)
+	gl.CellPadding = UDim2.fromOffset(6, 9)
+	gl.SortOrder = Enum.SortOrder.LayoutOrder
+	gl.Parent = grid
+
+	local shBtns = {}
+	local function selectShader(key)
+		shaderChoice = (shaderChoice ~= key) and key or nil
+		for k, b in pairs(shBtns) do
+			local isActive = (k == shaderChoice)
+			local st = b:FindFirstChildOfClass("UIStroke")
+			if st then
+				st.Transparency = isActive and 0 or 0.8
+				st.Color = isActive and ACCENT or Color3.fromRGB(120, 100, 170)
+			end
+		end
+		local ok, err = pcall(function()
+			applyShaderLight()
+			applySky()
+		end)
+		if not ok then notify("LightGumball loi", tostring(err):sub(1, 90)) end
+	end
+
+	for i, s in ipairs(SHADER_ORDER) do
+		local b = Instance.new("TextButton")
+		b.BackgroundColor3 = ROW
+		b.BorderSizePixel = 0
+		b.Font = Enum.Font.GothamBold
+		b.TextSize = 12
+		b.TextColor3 = TEXT
+		b.Text = s[2]
+		b.LayoutOrder = i
+		b.Parent = grid
+		round(b, 10)
+		stroke(b, Color3.fromRGB(120, 100, 170), 1.5, 0.8)
+		local sw = Instance.new("Frame")
+		sw.Size = UDim2.fromOffset(14, 14)
+		sw.Position = UDim2.new(0, 8, 0.5, -7)
+		sw.BackgroundColor3 = SHADERS[s[1]].sky
+		sw.BorderSizePixel = 0
+		sw.Parent = b
+		round(sw, 7)
+		b.MouseButton1Click:Connect(function() selectShader(s[1]) end)
+		shBtns[s[1]] = b
+	end
+
+	local shHint = label(pageShader, "Dung chung duoc voi nut Fix Lag", 10, MUTED, Enum.Font.Gotham, Enum.TextXAlignment.Center)
+	shHint.Size = UDim2.new(1, 0, 0, 16)
+	shHint.LayoutOrder = 3
+
+	showTab("fix")
+
+	local bubble = Instance.new("TextButton")
+	bubble.Size = UDim2.fromOffset(42, 42)
+	bubble.Position = UDim2.new(0, 10, 0.5, -172)
+	bubble.BackgroundColor3 = ACCENT
+	bubble.BorderSizePixel = 0
+	bubble.Text = "L"
+	bubble.Font = Enum.Font.GothamBold
+	bubble.TextSize = 18
+	bubble.TextColor3 = Color3.fromRGB(20, 8, 40)
+	bubble.Parent = gui
+	round(bubble, 21)
+	stroke(bubble, Color3.new(1, 1, 1), 1.5, 0.6)
+	bubble.MouseButton1Click:Connect(function() frame.Visible = not frame.Visible end)
+
+	local dragging, dragStart, startPos
+	header.InputBegan:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton1
+			or i.UserInputType == Enum.UserInputType.Touch then
+			dragging, dragStart, startPos = true, i.Position, frame.Position
+			i.Changed:Connect(function()
+				if i.UserInputState == Enum.UserInputState.End then dragging = false end
+			end)
+		end
+	end)
+	conns.dragMove = UserInputService.InputChanged:Connect(function(i)
+		if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement
+			or i.UserInputType == Enum.UserInputType.Touch) then
+			local d = i.Position - dragStart
+			frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X,
+				startPos.Y.Scale, startPos.Y.Offset + d.Y)
+		end
+	end)
+	conns.key = UserInputService.InputBegan:Connect(function(i, gp)
+		if not gp and i.KeyCode == Enum.KeyCode.RightControl then
+			frame.Visible = not frame.Visible
+		end
+	end)
+
+	local function getPing()
+		local ok, v = pcall(function()
+			return Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
+		end)
+		return ok and math.floor(v + 0.5) or nil
+	end
+	local acc, frames, pingTick = 0, 0, 0
+	local ping
+	conns.fps = RunService.Heartbeat:Connect(function(dt)
+		acc += dt
+		frames += 1
+		if acc >= 0.5 then
+			local fps = math.floor(frames / acc + 0.5)
+			pingTick += 1
+			if pingTick % 2 == 1 then ping = getPing() end
+			hud.Text = "FPS " .. fps .. (ping and ("  |  " .. ping .. "ms") or "")
+			hud.TextColor3 = fps >= 45 and ACCENT
+				or (fps >= 25 and Color3.fromRGB(240, 190, 70) or Color3.fromRGB(235, 90, 90))
+			acc, frames = 0, 0
+		end
+	end)
+
+	local handle = {}
+	function handle.Destroy()
+		shaderChoice = nil
+		pcall(applyShaderLight)
+		pcall(setWipe, false)
+		pcall(setClean, false)
+		pcall(setCement, false)
+		pcall(applySky)
+		for _, c in pairs(conns) do pcall(function() c:Disconnect() end) end
+		gui:Destroy()
+		hudGui:Destroy()
+	end
+	if getgenv then getgenv().LightGumball = handle end
+
+	notify("LightGumball", "Da chay. Bam nut tron L neu khong thay menu.")
+end
+
+local ok, err = pcall(main)
+if not ok then
+	warn("[LightGumball] " .. tostring(err))
+	notify("LightGumball loi", tostring(err):sub(1, 100))
+end
